@@ -24,6 +24,13 @@ volatile uint32_t native_aes_fairplay_key_uses = 0;
 // Uses of the FairPlay Streaming key 0x89c, and the key length of the last refused request (with its selector above).
 volatile uint32_t native_aes_fairplay_89c_uses = 0;
 volatile uint32_t native_aes_last_unsupported_bits = 0;
+// Questions to isKeySupported(): a caller that asks first and gets "no" never sends the request, so the refused ones and the last
+// refused selector are kept here. Malformed requests (no buffers, a length that is not whole blocks, a key length other than
+// 128/192/256 bits, a range outside the buffers) are refused before the selector is read and are counted apart.
+volatile uint32_t native_aes_key_queries = 0;
+volatile uint32_t native_aes_refused_queries = 0;
+volatile uint32_t native_aes_last_refused_query = 0;
+volatile uint32_t native_aes_bad_requests = 0;
 // The bytes of the completed requests and the time spent in them (mach_absolute_time ticks), for a board's log: together with
 // native_aes_completed they show whether anything sends bulk data through this provider and at what rate it is served.
 volatile uint64_t native_aes_bytes = 0, native_aes_ticks = 0;
@@ -81,10 +88,15 @@ public:
   }
   const char *getAlgorithmName() override { return "AES-CBC"; }
   bool isKeySupported(unsigned selector) override {
-    if (selector == 0) return true;
-    if (selector == kFairPlayLocalKeySelector || selector == kFairPlayStreamingKeySelector || selector == kNonceEntangleSelector)
-      return readUniqueChipId(nullptr);
-    return false;
+    const bool supported = selector == 0 ||
+                           ((selector == kFairPlayLocalKeySelector || selector == kFairPlayStreamingKeySelector ||
+                             selector == kNonceEntangleSelector) && readUniqueChipId(nullptr));
+    __atomic_fetch_add(&native_aes_key_queries, 1, __ATOMIC_RELAXED);
+    if (!supported) {
+      __atomic_fetch_add(&native_aes_refused_queries, 1, __ATOMIC_RELAXED);
+      __atomic_store_n(&native_aes_last_refused_query, selector, __ATOMIC_RELAXED);
+    }
+    return supported;
   }
   unsigned getSupportedOptions() override { return 1; }
   IOReturn performAES(void *, void *, task_t, unsigned long long, IOAESIV *,
@@ -197,14 +209,25 @@ bool NativeAES::start(IOService *provider)
       !IOService::start(provider)) return false;
   native_aes_kat_status = knownAnswerTest(this) ? 1 : 2;
   if (native_aes_kat_status != 1) return false;
-  // The self test refused selector 2001 on purpose: clear what it left so the telemetry counts requests only.
+  // The self test refused selector 2001, asked about it and sent a malformed request on purpose: clear what it left so the
+  // telemetry counts clients only.
   __atomic_store_n(&native_aes_last_unsupported_selector, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&native_aes_last_unsupported_bits, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&native_aes_unsupported_key, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&native_aes_key_queries, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&native_aes_refused_queries, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&native_aes_last_refused_query, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&native_aes_bad_requests, 0, __ATOMIC_RELAXED);
   setProperty("NativeAESSoftwareKeysOnly", true);
   native_aes_registered = 1;
   registerService();
   return true;
+}
+
+static IOReturn badRequest()
+{
+  __atomic_fetch_add(&native_aes_bad_requests, 1, __ATOMIC_RELAXED);
+  return kIOReturnBadArgument;
 }
 
 IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *output,
@@ -213,7 +236,7 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
                               unsigned long long outputOffset, IOAESCompletion callback, void *refcon)
 {
   if (!input || !output || !key || !iv || !bytes || (bytes & 15) ||
-      (key->bits != 128 && key->bits != 192 && key->bits != 256)) return kIOReturnBadArgument;
+      (key->bits != 128 && key->bits != 192 && key->bits != 256)) return badRequest();
   IOAESKeyData derived = {};
   struct DerivedKeyScrubber {
     IOAESKeyData *data;
@@ -241,7 +264,7 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
     return kIOReturnUnsupported;
   }
   if (inputOffset > input->getLength() || bytes > input->getLength() - inputOffset ||
-      outputOffset > output->getLength() || bytes > output->getLength() - outputOffset) return kIOReturnBadArgument;
+      outputOffset > output->getLength() || bytes > output->getLength() - outputOffset) return badRequest();
   const uint64_t entered = mach_absolute_time();
   unsigned char *buffer = static_cast<unsigned char *>(IOMalloc(4096));
   if (!buffer) return kIOReturnNoMemory;
@@ -290,7 +313,7 @@ IOReturn NativeAES::performAES(void *input, void *output, task_t task, unsigned 
                               IOAESIV *iv, IOAESOperation operation, IOAESKeyData *key,
                               IOAESCompletion callback, void *refcon)
 {
-  if (!task || !input || !output || !bytes) return kIOReturnBadArgument;
+  if (!task || !input || !output || !bytes) return badRequest();
   IOMemoryDescriptor *source = IOMemoryDescriptor::withAddressRange(
       reinterpret_cast<mach_vm_address_t>(input), bytes, kIODirectionOut, task);
   IOMemoryDescriptor *destination = IOMemoryDescriptor::withAddressRange(

@@ -197,7 +197,10 @@ bool NativeAES::start(IOService *provider)
       !IOService::start(provider)) return false;
   native_aes_kat_status = knownAnswerTest(this) ? 1 : 2;
   if (native_aes_kat_status != 1) return false;
+  // The self test refused selector 2001 on purpose: clear what it left so the telemetry counts requests only.
   __atomic_store_n(&native_aes_last_unsupported_selector, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&native_aes_last_unsupported_bits, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&native_aes_unsupported_key, 0, __ATOMIC_RELAXED);
   setProperty("NativeAESSoftwareKeysOnly", true);
   native_aes_registered = 1;
   registerService();

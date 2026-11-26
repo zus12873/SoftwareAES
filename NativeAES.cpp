@@ -21,18 +21,23 @@ volatile uint32_t native_aes_unsupported_key = 0;
 volatile uint32_t native_aes_last_unsupported_selector = 0;
 volatile uint32_t native_aes_nonce_key_uses = 0;
 volatile uint32_t native_aes_fairplay_key_uses = 0;
+// Uses of the FairPlay Streaming key 0x89c, and the key length of the last refused request (with its selector above).
+volatile uint32_t native_aes_fairplay_89c_uses = 0;
+volatile uint32_t native_aes_last_unsupported_bits = 0;
 // The bytes of the completed requests and the time spent in them (mach_absolute_time ticks), for a board's log: together with
 // native_aes_completed they show whether anything sends bulk data through this provider and at what rate it is served.
 volatile uint64_t native_aes_bytes = 0, native_aes_ticks = 0;
 }
 
 // Per-device UID-parented selectors (0x8a4: AppleImage4 boot nonce entangling in _darwin_el2_entangle_nonce; 0x899: FairPlayIOKit
-// local state wrapping for /private/var/db/adi and /private/var/db/fpsd). On Apple hardware both descend from per-device UID1 (parent
+// local state wrapping for /private/var/db/adi and /private/var/db/fpsd; 0x89c: FairPlay Streaming, asked for when Music builds the
+// server playback context of a protected track). On Apple hardware they descend from per-device UID1 (parent
 // 2000), unknown to Apple servers; this board has no hardware UID key, so domain-separated SHA-256 keys are derived from
 // /chosen/unique-chip-id (NativeAESSoftwareKeysOnly = true). Shared GID selectors (such as 0x8a1, parent 1001) and raw hardware keys
 // stay unsupported and record native_aes_last_unsupported_selector.
-enum : uint32_t { kFairPlayLocalKeySelector = 0x899, kNonceEntangleSelector = 0x8a4 };
+enum : uint32_t { kFairPlayLocalKeySelector = 0x899, kFairPlayStreamingKeySelector = 0x89c, kNonceEntangleSelector = 0x8a4 };
 static const char kFairPlayKeyLabel[] = "UniXNU software AES key 0x899";
+static const char kFairPlayStreamingKeyLabel[] = "UniXNU software AES key 0x89c";
 static const char kNonceKeyLabel[] = "UniXNU software AES key 0x8a4";
 static bool readUniqueChipId(uint64_t *chipOut)
 {
@@ -46,7 +51,8 @@ static bool readUniqueChipId(uint64_t *chipOut)
   if (chipOut) *chipOut = chip;
   return true;
 }
-static bool derivedDeviceKey(const char *label, size_t labelBytes, IOAESKeyData *out)
+// The first bits/8 bytes of SHA-256(label || chip ID): 128 bits for 0x899 and 0x8a4, 128 or 256 for 0x89c.
+static bool derivedDeviceKey(const char *label, size_t labelBytes, unsigned bits, IOAESKeyData *out)
 {
   uint64_t chip = 0;
   if (!readUniqueChipId(&chip)) return false;
@@ -57,8 +63,8 @@ static bool derivedDeviceKey(const char *label, size_t labelBytes, IOAESKeyData 
   SHA256_Update(&context, &chip, sizeof(chip));
   SHA256_Final(digest, &context);
   memset(out, 0, sizeof(*out));
-  out->bits = 128;
-  memcpy(out->bytes, digest, 16);
+  out->bits = bits;
+  memcpy(out->bytes, digest, bits / 8);
   cc_clear(sizeof(digest), digest);
   cc_clear(sizeof(context), &context);
   cc_clear(sizeof(chip), &chip);
@@ -76,7 +82,7 @@ public:
   const char *getAlgorithmName() override { return "AES-CBC"; }
   bool isKeySupported(unsigned selector) override {
     if (selector == 0) return true;
-    if (selector == kFairPlayLocalKeySelector || selector == kNonceEntangleSelector)
+    if (selector == kFairPlayLocalKeySelector || selector == kFairPlayStreamingKeySelector || selector == kNonceEntangleSelector)
       return readUniqueChipId(nullptr);
     return false;
   }
@@ -211,16 +217,23 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
     ~DerivedKeyScrubber() { cc_clear(sizeof(*data), data); }
   } derivedScrubber{&derived};
   if (key->selector == kNonceEntangleSelector && key->bits == 128 &&
-      derivedDeviceKey(kNonceKeyLabel, sizeof(kNonceKeyLabel), &derived)) {
+      derivedDeviceKey(kNonceKeyLabel, sizeof(kNonceKeyLabel), 128, &derived)) {
     __atomic_fetch_add(&native_aes_nonce_key_uses, 1, __ATOMIC_RELAXED);
     key = &derived;
   } else if (key->selector == kFairPlayLocalKeySelector && key->bits == 128 &&
-             derivedDeviceKey(kFairPlayKeyLabel, sizeof(kFairPlayKeyLabel), &derived)) {
+             derivedDeviceKey(kFairPlayKeyLabel, sizeof(kFairPlayKeyLabel), 128, &derived)) {
     __atomic_fetch_add(&native_aes_fairplay_key_uses, 1, __ATOMIC_RELAXED);
+    key = &derived;
+  } else if (key->selector == kFairPlayStreamingKeySelector && (key->bits == 128 || key->bits == 256) &&
+             derivedDeviceKey(kFairPlayStreamingKeyLabel, sizeof(kFairPlayStreamingKeyLabel), key->bits, &derived)) {
+    __atomic_fetch_add(&native_aes_fairplay_89c_uses, 1, __ATOMIC_RELAXED);
     key = &derived;
   }
   if (key->selector || (operation != IOAESEncrypt && operation != IOAESDecrypt)) {
-    if (key->selector) __atomic_store_n(&native_aes_last_unsupported_selector, key->selector, __ATOMIC_RELAXED);
+    if (key->selector) {
+      __atomic_store_n(&native_aes_last_unsupported_selector, key->selector, __ATOMIC_RELAXED);
+      __atomic_store_n(&native_aes_last_unsupported_bits, key->bits, __ATOMIC_RELAXED);
+    }
     __atomic_fetch_add(&native_aes_unsupported_key, 1, __ATOMIC_RELAXED);
     return kIOReturnUnsupported;
   }
